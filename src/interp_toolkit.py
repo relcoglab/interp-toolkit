@@ -143,13 +143,15 @@ def save_attn_to_html(model, activation_tensor, input_text, filename_path):
     - input_text: The input text corresponding to the attention patterns.
     - filename: The path and name of the output HTML file to write to.
     """
-    # Extract the attention pattern from the activation tensor
-    #get rid of the batch and head dimensions, taking just the first one of each; we must keep layer, however, for vis to work right
-    attention_pattern = activation_tensor[:, 0, 0, :, :].detach().float().cpu().numpy()
-    import circuitsvis as cv
+   
+    # extract the attention pattern from the activation tensor - remove the batch dimension
+    attention_pattern = activation_tensor[:, 0, :, :].detach().float().cpu().numpy()
+
     # Convert the input text to string tokens
     tokens = model.to_str_tokens(input_text)
+
     html_content = cv.attention.attention_patterns(tokens=tokens, attention=attention_pattern)
+    
     with open(filename_path, "w") as f:
         f.write(str(html_content))
 
@@ -404,7 +406,7 @@ def filter_activation_cache(cache, model,hook_name: str, layer=None):
         #if there is at least one layer with the key, get the first layer's cache to extract dimensions
         #-- we expect these to be the same throughout.
         else: 
-            test_key = f"blocks.{layers_with_key[0]}.{hook_name}"
+            test_key = f"{key_prefix}.{layers_with_key[0]}.{hook_name}"
             cache_dims  = cache[test_key].shape 
 
             #predefine activations list with tensors of zeros of the size cache_dims for all layers
@@ -449,10 +451,19 @@ def get_pooled_activations(model,
         layer: The layer from which to extract activations.
         token_pos_indices: a range of token position indices to pool over.
         hook_name: The exact name of the hook to use for extracting activations.
+        Must be one of: resid_pre, resid_mid, resid_post, attn_out, mlp_out, embed,
+        pos_embed, normalized -- do NOT use for attention as it assumes specifically dimensionality.
         
     Returns:
         A tensor containing the pooled activations across the specified token positions.
     """
+
+    #chek that hook_name is valid for the model
+    # it must be one of: resid_pre, resid_mid, resid_post, attn_out, mlp_out, embed,
+    # pos_embed, normalized -- do NOT use for attention as it assumes specifically dimensionality.
+    valid_hook_names = ['hook_resid_pre', 'hook_resid_mid', 'hook_resid_post', 'hook_attn_out', 'hook_mlp_out', 'hook_embed', 'hook_pos_embed', 'hook_normalized']
+    if hook_name not in valid_hook_names:
+        raise ValueError(f"Invalid hook_name '{hook_name}'. Must be one of: {valid_hook_names}")
 
     #pass a single or a batch of prompts, a range of token indices, and 
     activation_cache, _ = get_activations(model = model, 
@@ -461,13 +472,15 @@ def get_pooled_activations(model,
                                            hook_type_filter=hook_name)
 
     
-    activation_tensor = filter_activation_cache(activation_cache, model, hook_name=hook_name)
+    activation_tensor = filter_activation_cache(activation_cache, 
+                                                model=model, 
+                                                hook_name=hook_name)
     # print(f"Activation tensor shape: {activation_tensor.shape} (layers, batch, tokens, d_model)")
     
     # Pooling by taking the mean across the token position dimension
-    pooled_activations_tensor = torch.mean(activation_tensor, dim=2) 
+    pooled_activations_tensor = torch.mean(activation_tensor, dim=-2) 
     these_dims = pooled_activations_tensor.shape
-    print(f"Returning tensor with dimensions:  {these_dims[0]} layers, {these_dims[1]} prompt batch(es), {these_dims[2]} activation dimensions")
+    print(f"Returning residual stream tensor with dimensions:  {these_dims[0]} layers, {these_dims[1]} prompt batch(es), {these_dims[2]} activation dimensions")
        
     
     return pooled_activations_tensor
@@ -525,7 +538,7 @@ def extract_activation_vector(model,
         #add to list of mean activations
         all_positive_activations.append(this_pooled_activation[:,0,:]) #remove the batch dimension, which is 1 because we are only passing one prompt at a time
     
-    #create average of the positive activations across all positive stimuli
+    #create average of the positive activations across all positive stimuli--ie., take mean across the stimulus dimension. 
     #this has shape: n_stim, n-layers, d_model. We want to average across the n_stim dimension, which is 0
     mean_positive_activation = torch.stack(all_positive_activations).mean(0)
     
@@ -585,7 +598,8 @@ def project_stimuli_onto_direction(stimuli: list[str],
     Args:
     stimuli: list of stimuli to project onto the activation direction.
     activation_direction: the activation direction vector to project onto.
-    hook_name: exact hook name to use for extracting activations.
+    hook_name: exact hook name to use for extracting activations. Must be a residual stream hook--
+        this does not work for attention hooks because the dimensionality is different.
     token_ind: the token position or tuple of indices from which to extract activations;
     system_message: an optional system message to include in all stimuli.
 
@@ -599,13 +613,17 @@ def project_stimuli_onto_direction(stimuli: list[str],
     
     assert activation_direction.shape[-1] == model.cfg.d_model,f"Error: Activation direction shape {activation_direction.shape} does not match model dimension {model.cfg.d_model}. Must pass a 1D vector with size = d-model."
 
+    valid_hook_names = ['hook_resid_pre', 'hook_resid_mid', 'hook_resid_post', 'hook_attn_out', 'hook_mlp_out', 'hook_embed', 'hook_pos_embed', 'hook_normalized']
+    if hook_name not in valid_hook_names:
+        raise ValueError(f"Invalid hook_name '{hook_name}'. Must be one of: {valid_hook_names}")
+
 
     #batch the stimuli 
     prompts_batch = [] 
     for stim in stimuli:        
         this_prompt = create_prompt(MODEL_FAMILY, system_message, stim)
         prompts_batch.append(this_prompt)
-
+   
 
     #get activations for all of the stimuli in all layers
     activation_cache, _ = get_activations(
@@ -613,18 +631,22 @@ def project_stimuli_onto_direction(stimuli: list[str],
                         input_text = prompts_batch,
                         token_pos= token_ind,
                         hook_type_filter = hook_name)
-    
-    #these_activations has dims [n_layers, batch, tokens, d_model]
-    # print(activation_cache['blocks.0.hook_' + hook_name].shape)
-
     #create tensor with dimensions [n_layers, batch, tokens, d_model] 
     activation_tensor = filter_activation_cache(activation_cache, model, hook_name=hook_name)
 
 
+    #check assumptions about dimensionality, [n_layers, batch, tokens, d_model]
+    assert activation_tensor.shape[0] == model.cfg.n_layers, f"Error: Activation cache shape dim 0 {activation_cache.shape} does not match model number of layers {model.cfg.n_layers}."
+    assert activation_tensor.shape[1] == len(prompts_batch), f"Error: Activation cache shape dim 1 {activation_cache.shape} does not match number of prompts {len(prompts_batch)}."
+    assert activation_tensor.shape[3]== model.cfg.d_model, f"Error: Activation cache shape dim 3 {activation_cache.shape} does not match model dimension {model.cfg.d_model}."
+
+   
     #collapse across the token dimension, leaving only the layer and d_model dimensions
-    activation_tensor = torch.mean(activation_tensor, dim=(2)) 
+    activation_tensor = torch.mean(activation_tensor, dim=2) 
+
+
     #normalizes the activations to unit length; applies to last dimension, which is d_model, thus the activations
-    # activation_norm = activation_tensor / activation_tensor.norm(dim=-1, keepdim=True)    
+    activation_norm = activation_tensor / activation_tensor.norm(dim=-1, keepdim=True)    
 
     #move to cpu because otherwise there is an error in numpy;it needs things on cpu for some reason
     activation_tensor = activation_tensor.float()

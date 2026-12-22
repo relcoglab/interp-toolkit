@@ -1,4 +1,3 @@
-from xml.parsers.expat import model
 
 import torch
 import transformer_lens
@@ -16,11 +15,11 @@ import numpy as np
 import re
 import warnings
 from contextlib import suppress
+import circuitsvis as cv
+# from xml.parsers.expat import model
 
 
 
-#device should be set once as a global variable and then always used
-#we may need make some classes to do this
 
 ROOT_PATH = Path(__file__).resolve().parent
 
@@ -135,6 +134,25 @@ def delete_hf_model_cache(model_path):
 
 #PLOT UTILS
 
+def save_attn_to_html(model, activation_tensor, input_text, filename_path):
+    """
+    Save attention patterns to an HTML file.
+
+    Parameters:
+    - activation_tensor: tensor which includes the attention patterns.
+    - input_text: The input text corresponding to the attention patterns.
+    - filename: The path and name of the output HTML file to write to.
+    """
+    # Extract the attention pattern from the activation tensor
+    #get rid of the batch and head dimensions, taking just the first one of each; we must keep layer, however, for vis to work right
+    attention_pattern = activation_tensor[:, 0, 0, :, :].detach().float().cpu().numpy()
+    import circuitsvis as cv
+    # Convert the input text to string tokens
+    tokens = model.to_str_tokens(input_text)
+    html_content = cv.attention.attention_patterns(tokens=tokens, attention=attention_pattern)
+    with open(filename_path, "w") as f:
+        f.write(str(html_content))
+
 def imshow(tensor, renderer=None, xaxis="", yaxis="", **kwargs):
     px.imshow(
         utils.to_numpy(tensor),
@@ -230,10 +248,54 @@ def generate(model, input_text: str, max_new_tokens: int = 50) -> str:
 
 ## ACTIVATION UTILS
 
+def get_hook_dimensions(hook_name: str) -> Tuple[str, ...]:
+    """Return the typical axis names for a standard TransformerLens hook.
+
+    Accepts a hook suffix such as ``attn.hook_pattern`` or a full cache key
+    such as ``blocks.0.attn.hook_pattern``. The dimensions describe an
+    unsliced activation with its batch dimension present; actual cache shapes
+    can differ by model and caching options. Raises ValueError for unsupported
+    names rather than guessing their dimensions.
+
+    Author: Copilot
+    """
+    residual = ("batch", "token position", "d_model")
+    head_vector = ("batch", "token position", "head", "d_head")
+    pattern = ("batch", "head", "token position", "token position")
+    mlp = ("batch", "token position", "d_mlp")
+    scale = ("batch", "token position", "1")
+
+    layer_hooks = {
+        **{f"hook_{name}": residual for name in (
+            "resid_pre", "resid_mid", "resid_post", "attn_out", "mlp_out"
+        )},
+        **{f"attn.hook_{name}": head_vector for name in ("q", "k", "v", "z")},
+        **{f"attn.hook_{name}": pattern for name in ("pattern", "attn_scores")},
+        "attn.hook_result": ("batch", "token position", "head", "d_model"),
+        **{f"mlp.hook_{name}": mlp for name in ("pre", "post", "mid")},
+        **{f"{name}.hook_normalized": residual for name in ("ln1", "ln2", "mlp.ln")},
+        **{f"{name}.hook_scale": scale for name in ("ln1", "ln2", "mlp.ln")},
+    }
+    global_hooks = {
+        "hook_embed": residual,
+        "hook_pos_embed": residual,
+        "ln_final.hook_normalized": residual,
+        "ln_final.hook_scale": scale,
+    }
+    layer_match = re.fullmatch(r"blocks\.[0-9]+\.(.+)", hook_name)
+    if layer_match:
+        dimensions = layer_hooks.get(layer_match.group(1))
+    else:
+        dimensions = layer_hooks.get(hook_name) or global_hooks.get(hook_name)
+    if dimensions is None:
+        raise ValueError(f"Unsupported hook name: {hook_name!r}")
+    return dimensions
+
+
 def get_activations(
     model: transformer_lens.model_bridge.transformer_bridge.TransformerBridge,
     input_text: Union[str, List[str]], 
-    token_pos: Union[int, tuple],
+    token_pos: Union[int, tuple] = None,
     hook_type_filter: str = None,
     stop_at_layer: int = None) -> torch.Tensor:
 
@@ -264,8 +326,8 @@ def get_activations(
 
 
     # run model with cache to collect activations and logits
-    # using the names filter saves memory so we add it directly here
-    # # same with token positions. note we can pass a tuple to get a slice 
+    # note: using the names filter saves memory so we add it directly here
+    # same with token positions: note you can pass a tuple to get a slice 
 
     if(hook_type_filter is None):
             hook_type_filter = ".*"  # Match all if no filter is provided
@@ -288,55 +350,88 @@ def get_activations(
 def filter_activation_cache(cache, model,hook_name: str, layer=None):
 
 
-    """ Takes an activation cache (a dictionary object) and returns a list of tensors
-    Provide the requested hook name (must be unique) and a cache object.
-    Returns activations: a list of tensors indexed by layer.
+    """filter_activation_cache: Takes an activation cache (a dictionary object) as returned by get_activations
+      and returns a list of tensors for a specific, unique hook name. 
+    The name must be unique, otherwise the tensor object will be uninterpretable. 
+    Provide the requested hook name (must be exact) and an activation_cache object.
+    Use a lookup helper like utils.get_act_name, to pass a shorthand hook name.
+    Returns a list of tensors indexed by layer, batch, and token position. 
+    These will vary in size; dimensionality of the return tensor is printed.
+    The activation cache dimensions vary by the component type. We return 
+    some helpful messages to help. 
+    """
 
-    This can be useful for organizing activation caches by layer into a tensor.
+    key_prefix = 'blocks' #this seems to not ever change but tbd
 
-    Activation cache dimensions:(n_layers, batch, num tokens, d_model)
-
-    Check that there is a valid input layer given the # layers of the model passed 
-    if layer is not None and (layer < 0 or layer >= model.cfg.n_layers):
-        raise ValueError(f"layer must be between 0 and {model.cfg.n_layers-1}") """
-
-    activations = []
-
-    key_prefix = 'blocks'
-
-
+    #if requesting a specific layer, check that layer is valid, then return the cache
     if layer is not None:
+
         if layer < 0 or layer >= model.cfg.n_layers:
             raise ValueError(f"layer must be between 0 and {model.cfg.n_layers-1}")
+        
         key = f"{key_prefix}.{layer}.{hook_name}"
+
         if key in cache:
             layer_cache = cache[key]
-            these_dims = layer_cache.shape
-            activations.append(layer_cache)
+            activations = layer_cache
+            layers_with_key = layer
+            cache_dims = layer_cache.shape
         else:
-            print('Error: key not found in cache. Returning a tensor of zeros.')
-            layer_cache = torch.zeros((1, 1, model.cfg.d_model), device=model.cfg.device) #if the key is not found, return a tensor of zeros with the correct shape
-            activations.append(layer_cache)
+           print(f'Error: key not found in cache for layer {l}. Skipping.')
+
+        print(f"Returning tensor with dimensions: {len(activations)} layers, and the following shape for each layer: {cache_dims}")
+        print(f"Given the cache hook name provided, these are expected to represent: {get_hook_dimensions(hook_name)}")
+             
+        
+
+    #if requesting all layers, loop through all that have this key.
     else:
-        layer_cache = []
-        
-        for l in range(model.cfg.n_layers):
-
-            key = f"{key_prefix}.{l}.{hook_name}"
-
-            if key in cache:
-                layer_cache = cache[key]  
-                these_dims = layer_cache.shape
-                
-            elif layer_cache != []:
-                print('Error: key not found in cache. Returning a tensor of zeros.')
-                layer_cache = torch.zeros((layer_cache.shape), device=model.cfg.device) #if the key is not found, return a tensor of zeros with the correct shape
-            
-            activations.append(layer_cache)        
         
 
-    print(f"Returning tensor with dimensions: {len(activations)} layers, {these_dims[0]} prompt batch(es), {these_dims[1]} token(s), {these_dims[2]} model dimensions")
-    activations = torch.stack(activations, dim=0)  
+        #first, determine which layers have this key.
+        layers_with_key = [l for l in range(model.cfg.n_layers) if f"{key_prefix}.{l}.{hook_name}" in cache]
+        layers_without_key = [l for l in range(model.cfg.n_layers) if f"{key_prefix}.{l}.{hook_name}" not in cache]
+
+
+        print(f"Layers numbers found in cache with this key: {layers_with_key}")
+
+
+        #if no layers with key found, return error
+        if not layers_with_key:
+            print(f"Warning: No layers found in cache with hook name '{hook_name}'. Returning an empty tensor.")
+            return torch.empty((0, 0, 0, 0), device=model.cfg.device)
+        
+        #if there is at least one layer with the key, get the first layer's cache to extract dimensions
+        #-- we expect these to be the same throughout.
+        else: 
+            test_key = f"blocks.{layers_with_key[0]}.{hook_name}"
+            cache_dims  = cache[test_key].shape 
+
+            #predefine activations list with tensors of zeros of the size cache_dims for all layers
+            activations = cache[test_key].new_zeros((model.cfg.n_layers, *cache_dims))
+
+            # next, retrieve the caches from those layers  and add to activations list indexed by layer number
+            for l in layers_with_key:
+
+                this_key = f"{key_prefix}.{l}.{hook_name}"
+                layer_cache = cache[this_key]  
+
+            #     #throw error if there is any dimensionality inconsistency across layers with this key
+                assert layer_cache.shape == cache_dims, f"Error: Inconsistent dimensions found in cache at layer {l}. Expected {cache_dims}, got {layer_cache.shape}."
+               
+            #     #add the layer cache to the activations list at the index corresponding to the layer number
+                activations[l] = layer_cache
+
+        #print dimensions of the return object 
+        #check what kind of cache object are we returning and use a helper function to return an explanation of the dimensionality
+        
+        print(f"Returning tensor with dimensions: {len(activations)} layers, and the following shape for each layer: {cache_dims}")
+        print(f"Given the cache hook name provided, these are expected to represent: {get_hook_dimensions(hook_name)}")
+     
+
+  
+
+        # activations = torch.stack(activations, dim=0)  
 
 
     return activations
@@ -358,7 +453,6 @@ def get_pooled_activations(model,
     Returns:
         A tensor containing the pooled activations across the specified token positions.
     """
-    print(token_pos_indices)
 
     #pass a single or a batch of prompts, a range of token indices, and 
     activation_cache, _ = get_activations(model = model, 
@@ -373,7 +467,7 @@ def get_pooled_activations(model,
     # Pooling by taking the mean across the token position dimension
     pooled_activations_tensor = torch.mean(activation_tensor, dim=2) 
     these_dims = pooled_activations_tensor.shape
-    print(f"Returning tensor with dimensions:  {these_dims[0]} layers, {these_dims[1]} prompt batch(es), {these_dims[2]} model dimensions")
+    print(f"Returning tensor with dimensions:  {these_dims[0]} layers, {these_dims[1]} prompt batch(es), {these_dims[2]} activation dimensions")
        
     
     return pooled_activations_tensor
@@ -396,7 +490,7 @@ def extract_activation_vector(model,
     and then subtracts the two to produce a direction vector. 
     Provide list of positive and negative stimuli and token positions from which to extract the activations.
 
-
+    Args:
     positive_stimuli: the list of positive stimuli.
     negative_stimuli: the list of negative stimuli.
     token_indices_positive: the list of token positions for the positive stimuli.
@@ -404,6 +498,8 @@ def extract_activation_vector(model,
     hook_name: the exact name of hook to use for extracting activations.
     layer: the layer from which to extract activations.
     system_message: an optional system message to include in all stimuli.
+
+    Returns: a single tensor containing the direction vector, with dimensions (n_layers, d_model).
 
     To get this across multiple layers, loop through layers with a higher level function and aggregate.
     """
@@ -478,23 +574,28 @@ def project_stimuli_onto_direction(stimuli: list[str],
                                 system_message: str = '',
                                 layer: int = None):
 
-    """     Project a list of stimuli onto a specific activation direction.
+    """Project a list of stimuli onto a specific activation direction.
 
-    #Gets activation to each stimulus in list (defaut: at last token)
-    #Projects that activation using inner product to activation direction vector
-    # If no layer is specified, it will return ALL layers 
-    # Returns projections, which has dims (n stimuli) if a specific layer is indicated,
-    # otherwise has dims nstimuli, nlayers.
+    Gets activation to each stimulus in list (defaut: at last token)
+    Projects that activation using inner product to activation direction vector
+    If no layer is specified, it will return ALL layers 
+    Returns projections, which has dims (n stimuli) if a specific layer is indicated,
+    otherwise has dims nstimuli, nlayers.
 
-    #stimuli: list of stimuli to project onto the activation direction.
-    #activation_direction: the activation direction vector to project onto.
-    #hook_name: exact hook name to use for extracting activations.
-    #token_ind: the token position or tuple of indices from which to extract activations;
-    #system_message: an optional system message to include in all stimuli.
+    Args:
+    stimuli: list of stimuli to project onto the activation direction.
+    activation_direction: the activation direction vector to project onto.
+    hook_name: exact hook name to use for extracting activations.
+    token_ind: the token position or tuple of indices from which to extract activations;
+    system_message: an optional system message to include in all stimuli.
 
-    #note that this is weird because then you are projecting from each layer of the stimuli to one
-    #specific direction presumably derived from a specific layer.
-    #This use isn't recommended. """
+    Returns: a tensor containing the projections of the stimuli onto the activation direction, 
+    with dimensions ( n_layers,n_stimuli]) if no layer is specified, or (n_stimuli,) if a specific layer is specified.
+
+    Note that it is weird to run this for all layers,
+    because then you are projecting from each layer of the stimuli to one
+    specific direction presumably derived from a specific layer.
+    This use isn't recommended but maybe you want to do it for some reason. """
     
     assert activation_direction.shape[-1] == model.cfg.d_model,f"Error: Activation direction shape {activation_direction.shape} does not match model dimension {model.cfg.d_model}. Must pass a 1D vector with size = d-model."
 
@@ -563,3 +664,84 @@ def project_stimuli_onto_direction(stimuli: list[str],
 
     return projections
       
+### FUNCTIONALITY FOR INTERVENTIONS
+
+# #a few predefined hook functions for interventions--write your own as needed! 
+# def direction_ablation_hook(
+#     activation: Float[Tensor, "... d_act"],
+#     hook: HookPoint,
+#     direction: Float[Tensor, "d_act"],
+#     coefficient: Float
+# ):
+#     """Remove the component of activation along direction"""
+#     proj = einops.einsum(activation, direction.view(-1, 1), '... d_act, d_act single -> ... single') * direction
+#     return activation - (coefficient * proj)
+
+# def activation_addition_hook(
+#     activation: Float[Tensor, "... d_act"],
+#     hook: HookPoint,
+#     direction: Float[Tensor, "d_act"]
+# ):
+#     """Add direction vector to activation"""
+#     return activation + (1 * direction)
+
+# def activation_subtract_hook(
+#     activation: Float[Tensor, "... d_act"],
+#     hook: HookPoint,
+#     direction: Float[Tensor, "d_act"]
+# ):
+#     """Subtract direction vector from activation"""
+#     return activation - (1 * direction)
+
+
+
+def get_generations_with_hooks(
+    model: transformer_lens.model_bridge.transformer_bridge.TransformerBridge,
+    prompts: Union[str, List[str]],
+    fwd_hooks: tuple, #   containing entries like ('blocks.1.attn.hook_pattern', hook_function)
+    max_tokens: int
+) -> List[str]:
+
+    
+    """Get model generations with hooks in batches"""
+
+  
+    model.reset_hooks() 
+
+    #tokenize the prompt input and ensure it is a list
+    if isinstance(prompts, str):
+        prompts = [prompts]
+    tokens = model.to_tokens(prompts) 
+    #dims are:  [batch, seq_len]
+
+    #TO DO: test that this works whether a list or a string is initially passed
+    all_tokens = torch.zeros(
+        (tokens.shape[0], tokens.shape[1] + max_tokens), 
+        dtype=torch.long, 
+        device=tokens.device
+    )
+    all_tokens[:, :tokens.shape[1]] = tokens
+
+    try:
+
+        for i in range(max_tokens):
+
+            new_tokens = all_tokens[:, :-max_tokens + i]
+            new_logits = model.run_with_hooks(
+                        new_tokens,
+                        return_type="logits",
+                        fwd_hooks=fwd_hooks)
+            next_tokens = new_logits[:, -1, :].argmax(dim=-1)  # greedy sampling
+            all_tokens[:, -max_tokens + i] = next_tokens
+
+
+        response = model.to_string(all_tokens)
+
+    except Exception as e:
+        log_info(f"Error during generation for batch {i}: {str(e)}")
+     
+    torch.cuda.empty_cache()
+        
+    return response
+        
+        

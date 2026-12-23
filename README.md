@@ -8,6 +8,15 @@ Relational Cognition Lab codebase for mechanistic interpretability. Dependencies
 
 Use Python version 3.11 as the interpreter for Jupyter, as dependencies are only installed for this version and not others that may be partially available.
 
+## Activation hook dimensions
+
+Use `interp_toolkit.get_hook_dimensions("blocks.0.attn.hook_pattern")` to get
+the typical axis names, e.g. `("batch", "head", "query_position", "key_position")`.
+Layer-independent names such as `attn.hook_pattern` also work. The helper covers
+common TransformerLens hooks and raises `ValueError` for unsupported names.
+These are conventions for unsliced activations with a batch dimension, not
+guaranteed shapes: inspect `activations[key].shape` for a particular model and run.
+
 
 
 

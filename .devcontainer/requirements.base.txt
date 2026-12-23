@@ -19,10 +19,10 @@ pytest
 requests
 seaborn
 statsmodels
-torch
+# --extra-index-url https://download.pytorch.org/whl/cu124
+# torch==2.6.0+cu124
 tqdm
 transformers
 types-requests
 python-dotenv
 transformer-lens
-

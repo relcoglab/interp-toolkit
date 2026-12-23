@@ -30,9 +30,8 @@ requests
 seaborn
 sentencepiece
 tqdm
-transformers
-torch
 plotly
+pathlib
 
 # dev dependencies
 black
@@ -40,3 +39,5 @@ isort
 mypy
 pytest
 types-requests
+
+circuitsvis

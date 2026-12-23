@@ -1,4 +1,4 @@
-# interp-toolkit
+# Interp-Toolkit
 
 Relational Cognition Lab codebase for mechanistic interpretability tools, using TransformerLens 4.0.
 

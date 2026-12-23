@@ -1,7 +1,8 @@
 # interp-toolkit
 
-Relational Cognition Lab codebase for mechanistic interpretability. Devcontainer settings are inherited from rc-lab-template.
+Relational Cognition Lab codebase for mechanistic interpretability tools, using TransformerLens 4.0.
 
+All credit to: https://transformerlensorg.github.io/TransformerLens/index.html 
 
 ## Setup
 
@@ -10,7 +11,7 @@ A docker devcontainer is provided to load all dependencies. Ensure you are runni
 
 Copy the `.env.template` file to `.env` and edit the contents to add your API keys; the only required API key token is for HuggingFace.
 
-Require Python 3.11. 
+Requires Python 3.11. 
 
 
 ## Getting Started 

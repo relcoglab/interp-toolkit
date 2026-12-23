@@ -1,4 +1,6 @@
 
+from xml.parsers.expat import model
+
 import torch
 import transformer_lens
 from typing import Optional, List, Union, Tuple
@@ -688,82 +690,135 @@ def project_stimuli_onto_direction(stimuli: list[str],
       
 ### FUNCTIONALITY FOR INTERVENTIONS
 
-# #a few predefined hook functions for interventions--write your own as needed! 
-# def direction_ablation_hook(
-#     activation: Float[Tensor, "... d_act"],
-#     hook: HookPoint,
-#     direction: Float[Tensor, "d_act"],
-#     coefficient: Float
-# ):
-#     """Remove the component of activation along direction"""
-#     proj = einops.einsum(activation, direction.view(-1, 1), '... d_act, d_act single -> ... single') * direction
-#     return activation - (coefficient * proj)
+def do_nothing_hook_fn(activation, hook: HookPoint):
+    """do_nothing_hook_fn: a hook function that does nothing to the activation.
+    
+    Args:
+        activation: The input activation tensor from the model.
+    
+    Returns:
+        The same activation tensor, unchanged.
+    """
+    return activation
 
-# def activation_addition_hook(
-#     activation: Float[Tensor, "... d_act"],
-#     hook: HookPoint,
-#     direction: Float[Tensor, "d_act"]
-# ):
-#     """Add direction vector to activation"""
-#     return activation + (1 * direction)
+def directional_ablation_hook_fn(
+    activation,
+    direction,
+    coefficient,
+    hook: HookPoint,
+):
+    """directional_ablation_hook_fn: removes the component of an activation along a specific direction.
+    
+    Args:
+        activation: The input activation tensor from the model.
+        hook: The hook point where this function is applied.
+        direction: The nonzero direction vector to ablate; it is normalized before use.
+        coefficient: A scalar that determines how much of the projection to remove from the activation.   
+    
+    
+    """
 
-# def activation_subtract_hook(
-#     activation: Float[Tensor, "... d_act"],
-#     hook: HookPoint,
-#     direction: Float[Tensor, "d_act"]
-# ):
-#     """Subtract direction vector from activation"""
-#     return activation - (1 * direction)
+    proj = einops.einsum(activation, direction.view(-1, 1), '... d_act, d_act single -> ... single') * direction
+    
+    new_activation = activation - (coefficient * proj)
+
+    return new_activation
+
+def activation_addition_hook_fn(
+    activation,   
+    direction,
+    hook: HookPoint,
+):
+    """Add direction vector to activation"""
+    return activation + (1 * direction)
+
+def activation_subtract_hook_fn(
+    activation,   
+    direction,
+     hook: HookPoint,
+):
+    """Subtract direction vector from activation"""
+    return activation - (1 * direction)
 
 
 
 def get_generations_with_hooks(
     model: transformer_lens.model_bridge.transformer_bridge.TransformerBridge,
     prompts: Union[str, List[str]],
-    fwd_hooks: tuple, #   containing entries like ('blocks.1.attn.hook_pattern', hook_function)
-    max_tokens: int
+    fwd_hooks: tuple,
+    max_tokens_to_generate: int
 ) -> List[str]:
 
     
-    """Get model generations with hooks in batches"""
+    """get_generations_with_hooks: function to get model generations with hooks in batches.
+    
+    Args:
+        model: The TransformerLens model object.
+        prompts: A string or list of strings representing the prompts to generate from.
+        fwd_hooks: A tuple of forward hooks to apply during generation. Each hook should be
+            a tuple containing the hook name and the corresponding hook function, 
+            e.g.,  ('blocks.1.attn.hook_pattern', my_hook_function).
+        max_tokens: The maximum number of tokens to generate for each prompt.
+
+    returns the model logits and generated text for each prompt in the batch. The generated text is returned as a list of strings.
+    
+    """
 
   
     model.reset_hooks() 
 
+    response = ''
+
     #tokenize the prompt input and ensure it is a list
     if isinstance(prompts, str):
         prompts = [prompts]
-    tokens = model.to_tokens(prompts) 
+
+    prompts_batch = [] 
+    for stim in prompts:        
+        this_prompt = create_prompt(MODEL_FAMILY, '', stim)
+        prompts_batch.append(this_prompt)
+   
     #dims are:  [batch, seq_len]
 
-    #TO DO: test that this works whether a list or a string is initially passed
+    input_tokens = model.to_tokens(prompts_batch)
+
+
     all_tokens = torch.zeros(
-        (tokens.shape[0], tokens.shape[1] + max_tokens), 
+        (input_tokens.shape[0], input_tokens.shape[1] + max_tokens_to_generate), 
         dtype=torch.long, 
-        device=tokens.device
+        device=input_tokens.device
     )
-    all_tokens[:, :tokens.shape[1]] = tokens
+    all_tokens[:, :input_tokens.shape[1]] = input_tokens
+
+
 
     try:
 
-        for i in range(max_tokens):
+    #TO DISCUSS: why this vs output_tokens = model.generate(tokens)?
+    #TO DO: consider doing compilation of the model if we are doing repeated calls.
+    # https://transformerlensorg.github.io/TransformerLens/content/hook_system.html
 
-            new_tokens = all_tokens[:, :-max_tokens + i]
+        for i in range(max_tokens_to_generate):
+
+            new_tokens = all_tokens[:, :-max_tokens_to_generate + i]
+       
             new_logits = model.run_with_hooks(
                         new_tokens,
                         return_type="logits",
                         fwd_hooks=fwd_hooks)
             next_tokens = new_logits[:, -1, :].argmax(dim=-1)  # greedy sampling
-            all_tokens[:, -max_tokens + i] = next_tokens
+            all_tokens[:, -max_tokens_to_generate + i] = next_tokens
 
 
         response = model.to_string(all_tokens)
+        # print(new_logits.shape)
+        final_logits = new_logits[:, -1, :]
 
     except Exception as e:
-        log_info(f"Error during generation for batch {i}: {str(e)}")
+        print(f"Error during generation for batch {i}: {str(e)}")
      
     torch.cuda.empty_cache()
         
-    return response
+    return response, final_logits
         
         
